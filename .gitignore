@@ -1,0 +1,17 @@
+# Data & generated artifacts
+data/
+*.db
+*.db-journal
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+.ruff_cache/
+build/
+dist/
