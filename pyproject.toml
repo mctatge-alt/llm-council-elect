@@ -1,7 +1,7 @@
 [project]
 name = "aibench"
 version = "0.1.0"
-description = "A personal AI model benchmark that picks the best, most-diverse models for an LLM council."
+description = "Elect and refresh a Karpathy-style LLM council from AI Stupid Level rankings (llm-council-elect)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

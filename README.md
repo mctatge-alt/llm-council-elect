@@ -1,102 +1,158 @@
-# aibench
+# llm-council-elect
 
-**Karpathy LLM Council** for Claude Code, Cursor, and friends: four role-conditioned
-OpenRouter advisors, anonymous peer review, and **you** (the in-editor model) as chairman.
+**Karpathy-style LLM council** for Claude Code, Cursor, and other coding agents: four
+role-conditioned OpenRouter advisors, anonymous peer review, and **you** as chairman.
 
-Rosters refresh autonomously from the free [AI Stupid Level](https://aistupidlevel.info) API.
-Optional local benchmarks (`aibench run`) add history and degradation monitoring.
+Advisor rosters refresh automatically from the free
+[AI Stupid Level](https://aistupidlevel.info) API. The CLI package inside this repo is
+`aibench` (benchmark + election tooling).
 
 ```
-AISL scores → per-role model fit → ~/.claude/council/models.json
-  → council.py (--no-chairman) → opinions + reviews
-  → your coding agent synthesizes the final answer
+AISL rankings → per-role model fit → ~/.claude/council/models.json
+  → council.py (--no-chairman) → opinions + peer reviews
+  → your coding agent writes the final answer
+```
+
+## What you get
+
+| Piece | Description |
+|-------|-------------|
+| **4 advisors** | Contrarian, First Principles, Outsider, Executor — each with its own system prompt and OpenRouter model |
+| **Chairman** | Whatever model you are already using in the IDE (not a paid council seat) |
+| **Auto-refresh** | `aibench refresh` re-elects models from AISL; optional macOS schedule |
+| **Slash command** | `/council` — static instructions; roster updates via `models.json` only |
+
+Inspired by [karpathy/llm-council](https://github.com/karpathy/llm-council).
+
+## Prerequisites
+
+- **Python 3.10+**
+- **[uv](https://docs.astral.sh/uv/getting-started/installation/)** (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
+- **[OpenRouter](https://openrouter.ai/)** API key (pay-as-you-go for council calls)
+- **Claude Code** and/or **Cursor** (optional but intended)
+
+## Quick start (~10 minutes)
+
+### 1. Clone and install
+
+```bash
+git clone https://github.com/mctatge-alt/llm-council-elect.git
+cd llm-council-elect
+uv sync
+```
+
+### 2. API key
+
+```bash
+cp .env.example .env
+# Edit .env — add OPENROUTER_API_KEY=sk-or-v1-...
+```
+
+Also copy `.env` to `~/.claude/council/.env` after step 3, or set the variable in your shell.
+
+### 3. Council runtime
+
+```bash
+mkdir -p ~/.claude/council
+cp council/council.py ~/.claude/council/council.py
+cp .env ~/.claude/council/.env   # if you use a file there
+```
+
+### 4. Elect advisors (free — uses AISL, no benchmark spend)
+
+```bash
+uv run aibench refresh
+```
+
+Writes `~/.claude/council/models.json` with four role → model assignments.
+
+### 5. Slash command
+
+**Claude Code:**
+
+```bash
+mkdir -p ~/.claude/commands
+cp commands/council-claude.md ~/.claude/commands/council.md
+```
+
+**Cursor** (per project or globally):
+
+```bash
+mkdir -p .cursor/commands    # in a project, or ~/.cursor/commands if your setup supports it
+cp commands/council-cursor.md .cursor/commands/council.md
+```
+
+### 6. Use it
+
+In Claude Code: `/council Should we ship this API redesign?`
+
+In Cursor: run the **Council** command from `/`, with your question in the same message.
+
+The agent runs `council.py --no-chairman`, reads the output, and synthesizes the final answer.
+
+## Costs
+
+| Action | OpenRouter spend |
+|--------|------------------|
+| `/council` (full) | ~5–9 advisor calls per question |
+| `/council` with `--quick` | ~4 calls (skips peer review) |
+| `aibench refresh` | **$0** (AISL API only) |
+| `aibench run` | Variable — full benchmark; see `aibench estimate` |
+
+## Commands
+
+```bash
+uv run aibench refresh              # AISL → models.json (recommended)
+uv run aibench select               # dry-run election
+uv run aibench schedule install --council --every-hours 8   # macOS auto-refresh
+
+# Optional local benchmark + degradation history
+uv run aibench run --preset frontier
+uv run aibench check
 ```
 
 ## Architecture
 
-| Piece | What |
-|-------|------|
-| **4 advisors** | Contrarian, First Principles, Outsider, Executor — each with a system prompt + OpenRouter model |
-| **Chairman** | Whatever agent you are using (not an OpenRouter seat, not in AISL election) |
-| **Refresh** | `aibench refresh` or `aibench select --write` re-reads AISL and rewrites `models.json` |
-| **Runtime** | `~/.claude/council/council.py` (copy from `council/council.py` in this repo) |
+**Chairman** = in-editor agent. **Never** written to `models.json` as an OpenRouter slug.
 
-## Setup
+**Advisors** = four external models. Roles are fixed prompts; AISL scores pick which slug
+fills each role on each refresh.
 
-```bash
-uv sync
-cp council/council.py ~/.claude/council/council.py   # or symlink
-```
+See [SECURITY.md](SECURITY.md) for keys, sandbox limits, and scheduled jobs.
 
-OpenRouter key in project `.env` or `~/.claude/council/.env`:
-
-```
-OPENROUTER_API_KEY=sk-or-v1-...
-```
-
-## Usage
-
-```bash
-# Elect council from AISL (dry run)
-uv run aibench select
-
-# Write roster for council.py
-uv run aibench select --write
-# or
-uv run aibench refresh
-
-# Optional: elect from a local benchmark run instead
-uv run aibench select --run 2 --write
-
-# Autonomous roster updates (macOS launchd, every 8h)
-uv run aibench schedule install --council --every-hours 8
-
-# Degradation monitoring on current council models (separate job)
-uv run aibench schedule install --every-hours 8   # runs `monitor`
-```
-
-In Claude Code or Cursor: `/council <question>` — runs `council.py --no-chairman`, then you synthesize.
-
-## models.json (v2)
+## models.json
 
 ```json
 {
   "chairman": "in-editor",
   "members": [
     {
-      "role": "outsider",
-      "title": "The Outsider",
-      "model": "meta-llama/llama-4-maverick",
-      "system": "You are the Outsider on an LLM Council...",
-      "scores": { "composite": 0.63, "role_fit": 0.78, "aisl_name": "..." }
+      "role": "contrarian",
+      "title": "The Contrarian",
+      "model": "moonshotai/kimi-k2.5",
+      "system": "You are the Contrarian on an LLM Council..."
     }
   ]
 }
 ```
 
-Legacy `council_models[]` is still written for backward compatibility.
+`council.py` reads this file on every run. You do **not** need to edit the slash command when the roster changes.
 
-## Role → AISL axis fit
+## Role → AISL signals
 
-| Role | AISL signals (approximate) |
-|------|----------------------------|
-| Contrarian | recovery, refusal resistance |
+| Role | AISL axes used for model fit |
+|------|------------------------------|
+| Contrarian | recovery, refusal |
 | First Principles | correctness, code quality |
-| Outsider | bonus for non–Big-3 vendors |
-| Executor | efficiency, spec adherence |
+| Outsider | non–Big-3 vendor bonus |
+| Executor | efficiency, spec |
 
-## Optional local benchmark
+## Development
 
 ```bash
-uv run aibench run --preset frontier
-uv run aibench check
-uv run aibench monitor
+uv run pytest
 ```
 
-Use when you want SQLite history, your own task suite, or CUSUM degradation alerts —
-not required for council refresh.
+## License
 
-## Install slash command
-
-Copy or link `council/council.py` to `~/.claude/council/` and use the `council.md`
-command in `~/.claude/commands/` (see `council-handoff.md`).
+MIT — see [LICENSE](LICENSE).

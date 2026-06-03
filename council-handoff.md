@@ -1,35 +1,25 @@
-# LLM Council — Handoff (target architecture)
+# llm-council-elect — handoff
 
-## Goal
+Public repo: **llm-council-elect** — Karpathy council + in-editor chairman + AISL refresh.
 
-Karpathy **llm-council** workflow with:
+## One-line goal
 
-1. **Four OpenRouter advisors** — role-conditioned (Contrarian, First Principles, Outsider, Executor)
-2. **Chairman = in-editor coding agent** (Claude Code, Cursor, Codex later) via `--no-chairman`
-3. **Autonomous roster refresh** from free **AI Stupid Level** API (`aibench refresh`)
+Four role-conditioned OpenRouter advisors; you synthesize; roster auto-updates from AISL.
 
-## Files
+## Paths
 
-| Path | Role |
-|------|------|
-| `council/council.py` | Runtime — install to `~/.claude/council/council.py` |
-| `~/.claude/council/models.json` | Written by `aibench select --write` / `aibench refresh` |
-| `~/.claude/commands/council.md` | Slash command (chairman = you) |
-| `aibench/` | Election + optional local benchmark |
+| Path | Purpose |
+|------|---------|
+| `council/council.py` | Install → `~/.claude/council/council.py` |
+| `~/.claude/council/models.json` | Written by `aibench refresh` |
+| `commands/council-claude.md` | → `~/.claude/commands/council.md` |
+| `commands/council-cursor.md` | → `.cursor/commands/council.md` |
 
 ## Commands
 
 ```bash
-uv run aibench refresh                    # AISL → models.json
-uv run aibench schedule install --council # launchd refresh job
+uv run aibench refresh
 uv run ~/.claude/council/council.py --no-chairman "question"
 ```
 
-## Chairman
-
-Not elected. Not an OpenRouter call in slash-command flow. `models.json` has `"chairman": "in-editor"`.
-
-## Separate: llm-council skill
-
-`~/.claude/skills/llm-council/` — five personas on **one** Claude model. Complementary;
-not wired to OpenRouter or AISL. This project is the **multi-model** path.
+Slash command does **not** need updating when models change — only `models.json` does.
