@@ -5,7 +5,8 @@ Subcommands:
     estimate     price a run before spending
     run          run (or --resume) the benchmark; persists to SQLite
     leaderboard  re-render a stored run's leaderboard (no API calls)
-    select       elect a vendor-diverse council from AISL (default) or a local run
+    select       elect role-based council from AISL (default) or a local run
+    refresh      select from AISL and write models.json (autonomous roster update)
 """
 from __future__ import annotations
 
@@ -165,6 +166,13 @@ def cmd_leaderboard(args) -> None:
     report.print_leaderboard(scores, run_id)
 
 
+async def cmd_refresh(args) -> None:
+    """Re-elect the council from AISL and update models.json (no local benchmark)."""
+    args.run = None
+    args.write = True
+    await cmd_select(args)
+
+
 async def cmd_select(args) -> None:
     if args.run is not None:
         conn, run_id = _require_run_id(args.run)
@@ -275,33 +283,38 @@ def _record_alerts(alerts) -> None:
 
 
 def cmd_schedule(args) -> None:
-    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{config.LAUNCHD_LABEL}.plist"
+    label = config.LAUNCHD_REFRESH_LABEL if args.council else config.LAUNCHD_LABEL
+    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
 
     if args.action == "status":
-        loaded = subprocess.run(["launchctl", "list", config.LAUNCHD_LABEL],
-                                 capture_output=True, text=True).returncode == 0
-        console.print(f"plist:  {plist_path} {'(exists)' if plist_path.exists() else '(absent)'}")
-        console.print(f"loaded: {'yes' if loaded else 'no'}")
+        for lbl in (config.LAUNCHD_LABEL, config.LAUNCHD_REFRESH_LABEL):
+            p = Path.home() / "Library" / "LaunchAgents" / f"{lbl}.plist"
+            loaded = subprocess.run(["launchctl", "list", lbl],
+                                    capture_output=True, text=True).returncode == 0
+            console.print(f"{lbl}: plist {'exists' if p.exists() else 'absent'}, loaded {'yes' if loaded else 'no'}")
         return
 
     if args.action == "uninstall":
         subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
         if plist_path.exists():
             plist_path.unlink()
-        console.print(f"[green]Removed[/] {config.LAUNCHD_LABEL}.")
+        console.print(f"[green]Removed[/] {label}.")
         return
 
     # install
     uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = "refresh" if args.council else "monitor"
+    label = config.LAUNCHD_REFRESH_LABEL if args.council else config.LAUNCHD_LABEL
+    log_name = "refresh.log" if args.council else "monitor.log"
     plist = {
-        "Label": config.LAUNCHD_LABEL,
-        "ProgramArguments": [uv, "run", "--directory", str(config.PROJECT_ROOT), "aibench", "monitor"],
+        "Label": label,
+        "ProgramArguments": [uv, "run", "--directory", str(config.PROJECT_ROOT), "aibench", cmd],
         "StartInterval": int(args.every_hours * 3600),
         "RunAtLoad": False,
         "WorkingDirectory": str(config.PROJECT_ROOT),
-        "StandardOutPath": str(config.DATA_DIR / "monitor.log"),
-        "StandardErrorPath": str(config.DATA_DIR / "monitor.log"),
+        "StandardOutPath": str(config.DATA_DIR / log_name),
+        "StandardErrorPath": str(config.DATA_DIR / log_name),
         "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")},
     }
     plist_path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,8 +325,8 @@ def cmd_schedule(args) -> None:
     if res.returncode != 0:
         console.print(f"[red]launchctl load failed:[/] {res.stderr.strip()}")
         sys.exit(1)
-    console.print(f"[green]Installed[/] {config.LAUNCHD_LABEL}: every {args.every_hours}h → "
-                  f"`aibench monitor`. Logs: {config.DATA_DIR / 'monitor.log'}")
+    console.print(f"[green]Installed[/] {label}: every {args.every_hours}h → "
+                  f"`aibench {cmd}`. Logs: {config.DATA_DIR / log_name}")
 
 
 # --- arg parsing -------------------------------------------------------------
@@ -380,6 +393,16 @@ def build_parser() -> argparse.ArgumentParser:
     sch.add_argument("action", choices=["install", "uninstall", "status"])
     sch.add_argument("--every-hours", type=float, default=8.0,
                      help="run interval in hours (default: 8)")
+    sch.add_argument("--council", action="store_true",
+                     help="schedule `aibench refresh` (AISL roster) instead of monitor")
+
+    ref = sub.add_parser("refresh", help="AISL role election + write models.json")
+    ref.add_argument("--skip-degraded", action="store_true",
+                     help="drop AISL models with degraded/critical status")
+    ref.add_argument("--no-axes", action="store_true",
+                     help="skip per-model AISL axis fetch (composite only)")
+    ref.add_argument("--no-validate", action="store_true",
+                     help="skip catalog validation before writing")
     return p
 
 
@@ -396,6 +419,8 @@ def main() -> None:
             cmd_leaderboard(args)
         elif args.cmd == "select":
             asyncio.run(cmd_select(args))
+        elif args.cmd == "refresh":
+            asyncio.run(cmd_refresh(args))
         elif args.cmd == "check":
             cmd_check(args)
         elif args.cmd == "monitor":
