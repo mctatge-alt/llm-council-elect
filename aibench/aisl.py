@@ -36,14 +36,13 @@ VENDOR_PREFIX: dict[str, list[str]] = {
     "amazon": ["amazon"],
 }
 
-# AISL axis keys → aibench ModelScore field names (for models.json rationale).
-_AISL_AXIS_MAP = {
-    "correctness": "correctness",
-    "spec": "instruction_compliance",
-    "codeQuality": "correctness",  # blended into correctness when no separate field
-    "stability": "stability",
-    "refusal": "refusal",
-}
+# AISL detail-API axis keys (latestScore.axes), all 0..1. Role weights in
+# roles.py reference these raw names directly, so fetch_model_axes passes them
+# through unchanged rather than renaming.
+_AISL_AXIS_KEYS = (
+    "correctness", "spec", "codeQuality", "efficiency",
+    "stability", "refusal", "recovery",
+)
 
 _SLUG_SKIP = re.compile(r":free$")
 
@@ -168,7 +167,9 @@ async def fetch_model_axes(
     model_id: str,
     client: httpx.AsyncClient,
 ) -> dict[str, float]:
-    """Per-axis breakdown from AISL detail API (0..1). Empty if unavailable."""
+    """Per-axis breakdown from AISL detail API, keyed by raw AISL axis names
+    (correctness, spec, codeQuality, efficiency, stability, refusal, recovery),
+    each clamped to 0..1. Empty if unavailable."""
     try:
         resp = await client.get(AISL_MODEL_URL.format(model_id=model_id))
         resp.raise_for_status()
@@ -176,11 +177,11 @@ async def fetch_model_axes(
     except httpx.HTTPError:
         return {}
     out: dict[str, float] = {}
-    for aisl_key, field in _AISL_AXIS_MAP.items():
-        if aisl_key in axes and axes[aisl_key] is not None:
-            val = float(axes[aisl_key])
+    for key in _AISL_AXIS_KEYS:
+        val = axes.get(key)
+        if val is not None:
             # AISL hourly axes are already 0..1; composite score is 0..100.
-            out[field] = max(out.get(field, 0.0), min(1.0, val))
+            out[key] = max(0.0, min(1.0, float(val)))
     return out
 
 
@@ -191,7 +192,7 @@ def _aisl_to_model_score(row: dict[str, Any], axes: dict[str, float]) -> ModelSc
         model=row["slug"],
         composite=composite,
         correctness=axes.get("correctness", composite),
-        instruction_compliance=axes.get("instruction_compliance", composite),
+        instruction_compliance=axes.get("spec", composite),
         stability=axes.get("stability", composite),
         refusal=axes.get("refusal", composite),
         latency=0.5,
