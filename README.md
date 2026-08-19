@@ -36,7 +36,7 @@ Inspired by [karpathy/llm-council](https://github.com/karpathy/llm-council).
 ### 1. Clone and install
 
 ```bash
-git clone https://github.com/mctatge-alt/llm-council-elect.git
+git clone https://github.com/mctatge/llm-council-elect.git
 cd llm-council-elect
 uv sync
 ```
@@ -155,4 +155,4 @@ uv run pytest
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Built by [Mitch Tatge](https://github.com/mctatge).
