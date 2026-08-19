@@ -9,7 +9,7 @@ Convene the LLM council on: **$ARGUMENTS**
 You are the **Chairman** (this Claude Code session). Four **role-conditioned** advisors
 (Contrarian, First Principles, Outsider, Executor) are configured in
 `~/.claude/council/models.json` — refresh the roster with `aibench refresh` from the
-[llm-council-elect](https://github.com/mctatge-alt/llm-council-elect) repo.
+[llm-council-elect](https://github.com/mctatge/llm-council-elect) repo.
 
 Steps:
 1. If the question concerns this repo, gather relevant files/snippets (Read/Grep/Glob).
