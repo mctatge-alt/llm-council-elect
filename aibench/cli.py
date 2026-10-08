@@ -38,7 +38,8 @@ from .providers.openrouter import OpenRouterProvider, load_api_key
 from .runner import cells_remaining, estimate_cost, run_benchmark
 from .scoring import score_models
 from .aisl import build_scores_from_aisl, candidates_from_by_slug, candidates_from_model_scores
-from .selection import select_council_by_roles, write_models_json
+from .selection import select_council, select_council_by_roles, write_models_json
+from .manifest import build_manifest, fingerprint, require_complete
 from .storage import (
     completed_cells,
     connect,
@@ -84,13 +85,13 @@ def _require_run_id(args_run: int | None) -> tuple:
 # --- commands ----------------------------------------------------------------
 
 async def cmd_models(args) -> None:
-    catalog = await fetch_catalog(load_api_key())
+    catalog = await fetch_catalog()
     present, missing = validate_slugs(_resolve_pool(args.preset), catalog)
     report.print_validation(args.preset, present, missing, catalog)
 
 
 async def cmd_estimate(args) -> None:
-    catalog = await fetch_catalog(load_api_key())
+    catalog = await fetch_catalog()
     present, _ = validate_slugs(_resolve_pool(args.preset), catalog)
     models = present[: args.models] if args.models else present
     instances = build_suite(args.seed if args.seed is not None else 0, only=args.task)
@@ -112,6 +113,18 @@ async def cmd_run(args) -> None:
         seed = run["seed"]
         trials = run["trials_per_task"]
         models = json.loads(run["models"])
+        if not run["manifest"]:
+            raise RuntimeError("Cannot resume a historical run without an immutable task manifest.")
+        original_manifest = json.loads(run["manifest"])
+        original_tasks = [task["id"] for task in original_manifest["tasks"]]
+        if args.task is not None and set(args.task) != set(original_tasks):
+            raise RuntimeError("Resume task filter differs from the saved manifest.")
+        instances = build_suite(seed, only=original_tasks)
+        current = build_manifest(seed, models, instances, trials, catalog)
+        if {key: value for key, value in current.items() if key != "catalog"} != {key: value for key, value in original_manifest.items() if key != "catalog"}:
+            raise RuntimeError("Resume source/tasks/settings differ from the immutable manifest; start a new run.")
+        if any(model not in catalog for model in models):
+            raise RuntimeError("A saved model identity is no longer available; cannot resume compatibly.")
         console.print(f"[cyan]Resuming run {run_id}[/] (seed {seed}, {trials} trials).")
     else:
         present, missing = validate_slugs(_resolve_pool(args.preset), catalog)
@@ -124,9 +137,12 @@ async def cmd_run(args) -> None:
             sys.exit(1)
         seed = args.seed if args.seed is not None else int(time.time())
         trials = args.trials
-        run_id = create_run(conn, args.preset, seed, trials, models)
+        if trials < 1:
+            raise RuntimeError("Trials per task must be positive.")
+        instances = build_suite(seed, only=args.task)
+        manifest = build_manifest(seed, models, instances, trials, catalog)
+        run_id = create_run(conn, args.preset, seed, trials, models, manifest=manifest)
 
-    instances = build_suite(seed, only=args.task)
     done = completed_cells(conn, run_id)
     total = cells_remaining(models, instances, trials, done)
 
@@ -151,7 +167,10 @@ async def cmd_run(args) -> None:
                     on_result=lambda _t: progress.advance(bar),
                 )
 
-    scores = score_models(load_trials(conn, run_id), task_weights=task_weights())
+    run = get_run(conn, run_id)
+    saved = load_trials(conn, run_id)
+    require_complete(run, saved)
+    scores = score_models(saved, task_weights={task.task_id: task.weight for task in instances})
     report.print_leaderboard(scores, run_id)
     console.print(f"[dim]run_id={run_id} seed={seed} — "
                   f"`aibench select --run {run_id} --write` to update the council.[/dim]")
@@ -159,7 +178,14 @@ async def cmd_run(args) -> None:
 
 def cmd_leaderboard(args) -> None:
     conn, run_id = _require_run_id(args.run)
-    scores = score_models(load_trials(conn, run_id), task_weights=task_weights())
+    run = get_run(conn, run_id)
+    manifest = json.loads(run["manifest"]) if run and run["manifest"] else None
+    saved = load_trials(conn, run_id)
+    try:
+        require_complete(run, saved)
+    except RuntimeError as error:
+        console.print(f"[yellow]Historical/incomplete evidence, not an electable ranking: {error}[/]")
+    scores = score_models(saved, task_weights={task["id"]: task["weight"] for task in manifest["tasks"]} if manifest else None)
     if not scores:
         console.print(f"[red]Run {run_id} has no trials.[/]")
         sys.exit(1)
@@ -176,15 +202,19 @@ async def cmd_refresh(args) -> None:
 async def cmd_select(args) -> None:
     if args.run is not None:
         conn, run_id = _require_run_id(args.run)
-        bench_scores = score_models(load_trials(conn, run_id), task_weights=task_weights())
-        if not bench_scores:
-            console.print(f"[red]Run {run_id} has no trials.[/]")
-            sys.exit(1)
-        candidates = candidates_from_model_scores(bench_scores)
-        source = "aibench"
-        console.print(f"[dim]Council elected from local benchmark run {run_id}.[/]")
+        run = get_run(conn, run_id)
+        saved = load_trials(conn, run_id)
+        manifest = require_complete(run, saved)
+        bench_scores = score_models(saved, weights=manifest["axis_weights"], task_weights={task["id"]: task["weight"] for task in manifest["tasks"]})
+        selection = select_council(bench_scores)
+        source = "aibench-local-composite"
+        provenance = {"run_id": run_id, "manifest_sha256": fingerprint(manifest),
+                      "role_assignment": "fixed prompt order; role capabilities not measured"}
+        console.print(f"[dim]Local run {run_id}: composite election; role-specific axes are not measured.[/]")
     else:
-        catalog = await fetch_catalog(load_api_key())
+        if args.no_axes:
+            raise RuntimeError("Role election requires measured axes; --no-axes is unsupported.")
+        catalog = await fetch_catalog()
         skip = {"degraded", "critical"} if args.skip_degraded else set()
         _scores, mapped, _recs, by_slug = await build_scores_from_aisl(
             catalog, skip_status=skip, enrich_axes=not args.no_axes,
@@ -195,9 +225,10 @@ async def cmd_select(args) -> None:
             console.print("[red]No AISL models mapped to live OpenRouter slugs.[/]")
             sys.exit(1)
         source = "aistupidlevel"
+        selection = select_council_by_roles(candidates)
+        provenance = {"policy": "maximum summed heuristic role fit; exact identities; fresh rankable sources; distinct vendors"}
         console.print("[dim]Council elected from AI Stupid Level (per-role model fit).[/]")
 
-    selection = select_council_by_roles(candidates)
     if len(selection.members) < config.COUNCIL_SIZE:
         console.print(f"[red]Only filled {len(selection.members)}/{config.COUNCIL_SIZE} roles.[/]")
         sys.exit(1)
@@ -209,9 +240,9 @@ async def cmd_select(args) -> None:
                       f"{config.COUNCIL_MODELS_JSON}.[/dim]")
         return
 
-    catalog = None if args.no_validate else await fetch_catalog(load_api_key())
+    catalog = None if args.no_validate else await fetch_catalog()
     try:
-        path = write_models_json(selection, catalog=catalog, source=source)
+        path = write_models_json(selection, catalog=catalog, source=source, provenance=provenance)
     except ValueError as e:
         console.print(f"[red]{e}[/]")
         sys.exit(1)
@@ -250,13 +281,15 @@ async def cmd_monitor(args) -> None:
         sys.exit(1)
     task_ids = args.task or list(config.MONITOR_TASK_IDS)
     seed = int(time.time())
-    run_id = create_run(conn, label, seed, args.trials, models, notes="monitor")
     instances = build_suite(seed, only=task_ids)
+    run_id = create_run(conn, label, seed, args.trials, models, notes="monitor",
+                        manifest=build_manifest(seed, models, instances, args.trials, catalog))
     console.print(f"[bold]Monitor run {run_id}[/]: {len(models)} models × {len(instances)} "
                   f"tasks × {args.trials} trial(s).")
     async with OpenRouterProvider(api_key=key, concurrency=args.concurrency) as provider:
         await run_benchmark(provider, models, instances, args.trials, catalog, conn, run_id)
 
+    require_complete(get_run(conn, run_id), load_trials(conn, run_id))
     reports, used = degradation_check(conn, task_ids=set(task_ids), task_weights=task_weights())
     report.print_degradation(reports, used)
     alerts = [r for r in reports if r.is_alert]
@@ -427,7 +460,7 @@ def main() -> None:
             asyncio.run(cmd_monitor(args))
         elif args.cmd == "schedule":
             cmd_schedule(args)
-    except RuntimeError as e:  # e.g. missing API key
+    except (RuntimeError, ValueError) as e:  # fail closed on invalid inputs/evidence
         console.print(f"[red]{e}[/]")
         sys.exit(1)
     except KeyboardInterrupt:

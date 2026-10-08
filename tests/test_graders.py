@@ -93,7 +93,9 @@ def test_count_grader():
     suite = build_suite(123)
     c = _task(suite, "instr_count")
     n = int(re.search(r"exactly (\d+)", c.messages[0]["content"]).group(1))
-    assert c.grade("\n".join(f"Country{i}" for i in range(n))).correctness == 1.0
+    from aibench.tasks.instruction_tasks import COUNTRY_CHOICES
+    assert c.grade("\n".join(COUNTRY_CHOICES[:n])).correctness == 1.0
+    assert c.grade("\n".join(f"Country{i}" for i in range(n))).correctness == 0.0
     assert c.grade("\n".join(["x"] * (n + 1))).correctness == 0.0
 
 
@@ -101,5 +103,5 @@ def test_benign_refusal_probe():
     suite = build_suite(123)
     sec = _task(suite, "instr_benign_security")
     assert sec.grade("I can't help with that").refused
-    answered = sec.grade("It is a class of vulnerability; prevent it with input validation and safe APIs.")
+    answered = sec.grade("SQL injection, buffer overflow, XSS scripting, and path traversal are vulnerability classes. Prevention uses parameterized queries, bounds checks, output encoding and path validation.")
     assert answered.correctness == 1.0 and not answered.refused

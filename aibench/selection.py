@@ -7,6 +7,9 @@ the in-editor coding agent — never written as a paid advisor slot.
 from __future__ import annotations
 
 import json
+import math
+import os
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,7 +57,9 @@ def _role_fit_score(
         return composite
     total = wsum = 0.0
     for axis, w in weights.items():
-        val = axes.get(axis, composite)
+        if axis not in axes or not math.isfinite(axes[axis]) or not 0 <= axes[axis] <= 1:
+            raise ValueError(f"missing or invalid measured role axis: {axis}")
+        val = axes[axis]
         total += w * val
         wsum += w
     score = total / wsum if wsum else composite
@@ -82,13 +87,6 @@ def select_council(
         chosen_slugs.add(s.model)
         seen_vendors.add(vendor_of(s.model))
 
-    if len(chosen) < council_size:
-        for s in scores:
-            if len(chosen) >= council_size:
-                break
-            if s.model not in chosen_slugs:
-                chosen.append(s)
-                chosen_slugs.add(s.model)
 
     members = _members_from_slugs_and_roles(
         [s.model for s in chosen[: len(ROLE_IDS)]],
@@ -105,38 +103,30 @@ def select_council_by_roles(
     `candidates` entries: (slug, aisl_axes, vendor, score_metadata).
     Each slug may fill at most one role.
     """
-    used: set[str] = set()
-    members: list[CouncilMember] = []
-
-    for role in COUNCIL_ROLES:
-        best_slug: str | None = None
-        best_score = -1.0
-        best_meta: dict[str, Any] = {}
-        best_axes: dict[str, float] = {}
-
+    # Exhaustive assignment over four seats avoids role-order greediness.
+    # Vendor diversity is a hard policy: do not silently fill with duplicates.
+    candidates = sorted(candidates, key=lambda candidate: candidate[0])
+    fits = {(role.id, slug): _role_fit_score(role.id, axes, float(meta.get("composite", 0)), vendor)
+            for slug, axes, vendor, meta in candidates for role in COUNCIL_ROLES}
+    best = []
+    best_total = float("-inf")
+    def assign(index, used, vendors, picked, total):
+        nonlocal best, best_total
+        if index == len(COUNCIL_ROLES):
+            if total > best_total:
+                best, best_total = list(picked), total
+            return
+        role = COUNCIL_ROLES[index]
         for slug, axes, vendor, meta in candidates:
-            if slug in used:
+            if slug in used or (config.VENDOR_DEDUPE and vendor in vendors):
                 continue
-            composite = float(meta.get("composite", axes.get("correctness", 0.5)))
-            fit = _role_fit_score(role.id, axes, composite, vendor)
-            if fit > best_score:
-                best_score = fit
-                best_slug = slug
-                best_meta = {**meta, "role_fit": round(fit, 4)}
-                best_axes = axes
-
-        if best_slug is None:
-            continue
-        used.add(best_slug)
-        members.append(CouncilMember(
-            role=role.id,
-            model=best_slug,
-            title=role.title,
-            system=role.system,
-            scores=best_meta,
-        ))
-
-    return Selection(members=members, scores={m.model: m.scores for m in members})
+            assign(index + 1, used | {slug}, vendors | {vendor},
+                   picked + [(role, slug, meta, fits[(role.id, slug)])], total + fits[(role.id, slug)])
+    assign(0, set(), set(), [], 0)
+    members = [CouncilMember(role.id, slug, role.title, role.system,
+               {**meta, "role_fit": round(fit, 4), "role_axis_weights": ROLE_AISL_WEIGHTS[role.id]})
+               for role, slug, meta, fit in best]
+    return Selection(members=members, scores={member.model: member.scores for member in members})
 
 
 def _score_dict(s: ModelScore) -> dict[str, Any]:
@@ -168,6 +158,7 @@ def write_models_json(
     catalog: dict[str, ModelInfo] | None = None,
     *,
     source: str = "aibench",
+    provenance: dict | None = None,
 ) -> Path:
     """Write models.json v2 for council.py."""
     path = path or config.COUNCIL_MODELS_JSON
@@ -180,6 +171,7 @@ def write_models_json(
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": source,
+        "provenance": provenance or {},
         "chairman": selection.chairman,
         "chairman_model": None,
         "members": [
@@ -197,5 +189,12 @@ def write_models_json(
         "scores": selection.scores,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n")
+    rendered = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
+        temporary.write(rendered)
+        temporary_path = Path(temporary.name)
+    try:
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     return path

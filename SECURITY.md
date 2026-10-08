@@ -14,8 +14,11 @@ Each council session triggers multiple paid API calls (typically ~5–9 without 
 ## Model-generated code (`aibench run`)
 
 The optional local benchmark executes **untrusted Python from LLM outputs** in a
-host subprocess with timeouts and resource limits. That is **not** a security
-boundary — only run on machines you trust, with models you accept.
+host subprocess with timeouts, resource limits, restricted builtins and a small
+standard-library allowlist. Candidate code and assertions use separate namespaces
+and the runner verifies test completion. These checks address exercise grading,
+not arbitrary hostile Python isolation. Use a disposable container/VM for
+untrusted inputs; restrictions can reject otherwise valid Python.
 
 ## Network
 
@@ -29,4 +32,5 @@ boundary — only run on machines you trust, with models you accept.
 
 ## Reporting
 
-Open a GitHub issue for vulnerabilities you believe should be addressed privately.
+Use GitHub's private vulnerability reporting if enabled. Do not put credentials,
+private council inputs or exploit-sensitive details in a public issue.

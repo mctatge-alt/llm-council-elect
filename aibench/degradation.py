@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 
 from . import config
 from .scoring import score_models
-from .storage import latest_run_id, load_trials
+from .storage import get_run, latest_run_id, load_trials
+from .manifest import require_complete
 
 
 @dataclass
@@ -63,10 +64,15 @@ def build_series(
     runs = conn.execute("SELECT id, started_at FROM runs ORDER BY id ASC").fetchall()
     for r in runs:
         trials = load_trials(conn, r["id"])
+        try:
+            manifest = require_complete(get_run(conn, r["id"]), trials)
+        except RuntimeError:
+            continue  # no alerts from legacy, incomplete or changed-grader evidence
         if not task_ids.issubset({t.task_id for t in trials}):
             continue  # not a comparable run
         subset = [t for t in trials if t.task_id in task_ids]
-        for s in score_models(subset, task_weights=task_weights):
+        saved_weights = {task["id"]: task["weight"] for task in manifest["tasks"] if task["id"] in task_ids}
+        for s in score_models(subset, weights=manifest["axis_weights"], task_weights=saved_weights):
             series.setdefault(s.model, []).append(
                 SeriesPoint(r["id"], r["started_at"], s.composite)
             )

@@ -7,6 +7,7 @@ into one weighted composite. Higher is better on every axis.
 """
 from __future__ import annotations
 
+import math
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -67,8 +68,11 @@ def score_models(
     task_weights = task_weights or {}
 
     # model -> task_id -> [trials]
+    required_tasks = set(task_weights) if task_weights else {trial.task_id for trial in trials}
     grouped: dict[str, dict[str, list[Trial]]] = defaultdict(lambda: defaultdict(list))
     for t in trials:
+        if any(not math.isfinite(value) or not 0 <= value <= 1 for value in (t.correctness, t.instruction_compliance)):
+            raise ValueError("Cannot rank nonfinite or out-of-range trial grades.")
         grouped[t.model][t.task_id].append(t)
 
     raw: list[dict] = []
@@ -89,6 +93,12 @@ def score_models(
             stab.append(max(0.0, 1.0 - _pstdev(cvals)))
             lat.append(_median([t.latency_s for t in ts]))
             cost.append(_median([t.cost_usd for t in ts]))
+        for task_id in required_tasks - set(tasks):
+            per_task[task_id] = 0.0
+            corr_pairs.append((0.0, task_weights.get(task_id, 1.0)))
+            comp_pairs.append((0.0, task_weights.get(task_id, 1.0)))
+            stab.append(0.0)
+            refus.append(0.0)
         raw.append({
             "model": model,
             "correctness": _wmean(corr_pairs),          # harder tasks weigh more

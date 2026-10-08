@@ -5,6 +5,9 @@ to OpenRouter slugs, dedupe by vendor, and write models.json. No benchmark spend
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -36,14 +39,33 @@ VENDOR_PREFIX: dict[str, list[str]] = {
     "amazon": ["amazon"],
 }
 
-# AISL axis keys → aibench ModelScore field names (for models.json rationale).
-_AISL_AXIS_MAP = {
-    "correctness": "correctness",
-    "spec": "instruction_compliance",
-    "codeQuality": "correctness",  # blended into correctness when no separate field
-    "stability": "stability",
-    "refusal": "refusal",
-}
+# Preserve the raw keys used by roles.py (the existing axis-repair branch).
+_AISL_AXIS_KEYS = ("correctness", "spec", "codeQuality", "efficiency", "stability", "refusal", "recovery")
+
+def _number(value, maximum=1.0):
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a measured score")
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError) as error:
+        raise ValueError("invalid measured score") from error
+    if not math.isfinite(number) or not 0 <= number <= maximum:
+        raise ValueError("measured score is not finite or is out of range")
+    return number
+
+def _row_score(row):
+    value = row.get("currentScore") if row.get("currentScore") is not None else row.get("score")
+    return _number(value, 100) / 100
+
+def _validated_axes(payload):
+    axes = (payload.get("latestScore") or {}).get("axes") or {}
+    missing = set(_AISL_AXIS_KEYS) - set(axes)
+    if missing:
+        raise ValueError(f"AISL axis schema incomplete or changed: missing {sorted(missing)}")
+    return {key: _number(axes[key]) for key in _AISL_AXIS_KEYS}
+
+def _identity(name):
+    return tuple(re.findall(r"[a-z]+|\d+", name.lower().split("/")[-1]))
 
 _SLUG_SKIP = re.compile(r":free$")
 
@@ -66,60 +88,20 @@ class AislRecommendations:
     fastest: dict[str, Any] | None
 
 
-def _normalize_tokens(name: str) -> set[str]:
-    base = name.lower().split("/")[-1]
-    base = re.sub(r"-\d{8}$", "", base)
-    base = re.sub(r":.*$", "", base)
-    return set(re.findall(r"[a-z]+|\d+", base))
-
-
-def _slug_match_score(aisl_name: str, slug: str) -> float:
-    """Higher = better OpenRouter slug match for an AISL model name."""
-    if _SLUG_SKIP.search(slug) or slug.startswith("~"):
-        return -1.0
-    aisl_tokens = _normalize_tokens(aisl_name)
-    slug_part = slug.split("/", 1)[-1]
-    slug_tokens = _normalize_tokens(slug_part)
-    if not aisl_tokens or not slug_tokens:
-        return 0.0
-    score = float(len(aisl_tokens & slug_tokens))
-    aisl_norm = re.sub(r"[^a-z0-9]", "", aisl_name.lower())
-    slug_norm = re.sub(r"[^a-z0-9]", "", slug_part.lower())
-    if aisl_norm in slug_norm or slug_norm in aisl_norm:
-        score += 2.0
-    if "fast" in slug_part and "fast" not in aisl_name.lower():
-        score -= 1.5
-    # Penalize extra slug qualifiers not reflected in the AISL name.
-    extra = slug_tokens - aisl_tokens
-    score -= 0.4 * len(extra)
-    return score
-
-
 def resolve_slug(
     aisl_name: str,
     vendor: str,
     catalog: dict[str, ModelInfo],
 ) -> tuple[str | None, str]:
-    """Map one AISL row to the best live OpenRouter slug."""
-    prefixes = VENDOR_PREFIX.get(vendor, [vendor])
-    candidates = [
-        s for s in catalog
-        if any(s.startswith(f"{p}/") for p in prefixes)
-    ]
-    if not candidates:
-        return None, f"no OpenRouter models for vendor '{vendor}'"
-
-    ranked = sorted(candidates, key=lambda s: _slug_match_score(aisl_name, s), reverse=True)
-    best = ranked[0]
-    if _slug_match_score(aisl_name, best) < 1.0:
-        return None, f"weak match for '{aisl_name}' (best: {best})"
-
-    # Prefer the non-fast slug when AISL didn't ask for fast (e.g. opus-4.8 not opus-4.8-fast).
-    if best.endswith("-fast") and "fast" not in aisl_name.lower():
-        base = best[: -len("-fast")]
-        if base in catalog and _slug_match_score(aisl_name, base) >= _slug_match_score(aisl_name, best) - 1.0:
-            best = base
-    return best, ""
+    """Require exact normalized model/version identity; no family guessing."""
+    prefixes = VENDOR_PREFIX.get(vendor.lower(), [vendor.lower()])
+    matches = [slug for slug in catalog
+               if any(slug.startswith(prefix + "/") for prefix in prefixes)
+               and not _SLUG_SKIP.search(slug) and not slug.startswith("~")
+               and _identity(aisl_name) == _identity(slug)]
+    if len(matches) != 1:
+        return None, f"no unique exact model/version match for {aisl_name!r}"
+    return matches[0], "exact normalized model/version identity"
 
 
 async def fetch_rankings(
@@ -134,7 +116,9 @@ async def fetch_rankings(
         resp.raise_for_status()
         payload = resp.json()
         rows = payload.get("data") or []
-        rows.sort(key=lambda r: -(r.get("currentScore") or r.get("score") or 0))
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("AISL leaderboard schema changed")
+        # Eligibility and numeric validation happen before election below.
         return rows
     finally:
         if own:
@@ -168,32 +152,22 @@ async def fetch_model_axes(
     model_id: str,
     client: httpx.AsyncClient,
 ) -> dict[str, float]:
-    """Per-axis breakdown from AISL detail API (0..1). Empty if unavailable."""
-    try:
-        resp = await client.get(AISL_MODEL_URL.format(model_id=model_id))
-        resp.raise_for_status()
-        axes = (resp.json().get("latestScore") or {}).get("axes") or {}
-    except httpx.HTTPError:
-        return {}
-    out: dict[str, float] = {}
-    for aisl_key, field in _AISL_AXIS_MAP.items():
-        if aisl_key in axes and axes[aisl_key] is not None:
-            val = float(axes[aisl_key])
-            # AISL hourly axes are already 0..1; composite score is 0..100.
-            out[field] = max(out.get(field, 0.0), min(1.0, val))
-    return out
+    """All seven required finite raw axes, or a surfaced schema/network error."""
+    resp = await client.get(AISL_MODEL_URL.format(model_id=model_id))
+    resp.raise_for_status()
+    return _validated_axes(resp.json())
 
 
 def _aisl_to_model_score(row: dict[str, Any], axes: dict[str, float]) -> ModelScore:
-    raw = row.get("currentScore") if row.get("currentScore") is not None else row.get("score")
-    composite = max(0.0, min(1.0, float(raw or 0) / 100.0))
+    axes = _validated_axes({"latestScore": {"axes": axes}})
+    composite = _row_score(row)
     return ModelScore(
         model=row["slug"],
         composite=composite,
-        correctness=axes.get("correctness", composite),
-        instruction_compliance=axes.get("instruction_compliance", composite),
-        stability=axes.get("stability", composite),
-        refusal=axes.get("refusal", composite),
+        correctness=axes["correctness"],
+        instruction_compliance=axes["spec"],
+        stability=axes["stability"],
+        refusal=axes["refusal"],
         latency=0.5,
         cost=0.5,
     )
@@ -204,45 +178,59 @@ async def build_scores_from_aisl(
     *,
     skip_status: set[str] | None = None,
     enrich_axes: bool = True,
-) -> tuple[list[ModelScore], list[AislModel], AislRecommendations]:
-    """Map AISL rankings → ModelScore list ready for select_council().
+) -> tuple[list[ModelScore], list[AislModel], AislRecommendations, dict]:
+    """Return scores, diagnostics, optional hints and eligible source candidates.
 
-    When multiple AISL names resolve to the same slug, keeps the highest score.
+    Multiple exact rows for one slug use the highest eligible composite.
     """
+    if not enrich_axes:
+        raise RuntimeError("Role election requires all seven AISL axes; --no-axes cannot produce a measured role fit.")
     skip_status = skip_status or set()
     async with httpx.AsyncClient(timeout=60.0) as client:
         rows = await fetch_rankings(client)
-        recs = await fetch_recommendations(client)
-
-        mapped: list[AislModel] = []
-        by_slug: dict[str, tuple[dict[str, Any], AislModel, dict[str, float]]] = {}
-
+        # Optional recommendations are not used by this deterministic selector.
+        recs = AislRecommendations(None, None, None)
+        mapped = []
+        by_slug = {}
         for row in rows:
             vendor = row.get("vendor") or row.get("provider") or ""
             name = row.get("name") or ""
-            status = (row.get("status") or "normal").lower()
-            if status in skip_status:
+            status = (row.get("status") or "unknown").lower()
+            try:
+                score = _row_score(row)
+            except ValueError as error:
+                mapped.append(AislModel(str(row.get("id", "")), name, vendor, 0, status, map_note=str(error)))
+                continue
+            entry = AislModel(str(row.get("id", "")), name, vendor, score, status)
+            mapped.append(entry)
+            if row.get("rankable") is not True or row.get("isStale") is not False or status in skip_status:
+                entry.map_note = "excluded: rankability/freshness not established or status excluded"
                 continue
             slug, note = resolve_slug(name, vendor, catalog)
-            entry = AislModel(
-                id=str(row.get("id", "")),
-                name=name,
-                vendor=vendor,
-                score=float(row.get("currentScore") or row.get("score") or 0) / 100.0,
-                status=status,
-                slug=slug,
-                map_note=note,
-            )
-            mapped.append(entry)
-            if not slug:
+            entry.map_note = note
+            if not slug or not entry.id:
                 continue
-            axes: dict[str, float] = {}
-            if enrich_axes and row.get("id"):
-                axes = await fetch_model_axes(str(row["id"]), client)
-            row_with_slug = {**row, "slug": slug}
-            prev = by_slug.get(slug)
-            if prev is None or entry.score > prev[1].score:
-                by_slug[slug] = (row_with_slug, entry, axes)
+            try:
+                response = await client.get(AISL_MODEL_URL.format(model_id=entry.id))
+                response.raise_for_status()
+                detail = response.json()
+                if str(detail.get("id")) != entry.id or _identity(detail.get("name", "")) != _identity(name):
+                    raise ValueError("AISL detail identity does not match leaderboard")
+                axes = _validated_axes(detail)
+                latest = detail.get("latestScore") or {}
+                if not latest.get("ts") or latest.get("benchConfigId") is None:
+                    raise ValueError("missing upstream score timestamp/configuration identity")
+                provenance = {key: latest.get(key) for key in ("id", "ts", "suite", "sampleSize", "benchConfigId", "confidenceLower", "confidenceUpper", "standardError")}
+                provenance["row"] = {key: row.get(key) for key in ("rankable", "isStale", "suites", "coverage", "confidenceLower", "confidenceUpper", "standardError", "lastUpdated")}
+                provenance["snapshot_sha256"] = hashlib.sha256(json.dumps({"row": row, "detail": detail}, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            except (httpx.HTTPError, ValueError, TypeError) as error:
+                entry.map_note = f"excluded: unavailable/invalid role evidence ({error})"
+                continue
+            entry.slug = slug
+            candidate = {**row, "slug": slug, "provenance": provenance}
+            previous = by_slug.get(slug)
+            if previous is None or score > previous[1].score:
+                by_slug[slug] = (candidate, entry, axes)
 
     scores = [
         _aisl_to_model_score(r, axes)
@@ -258,7 +246,7 @@ def candidates_from_by_slug(
     """(slug, aisl_axes, vendor, metadata) tuples for role-based selection."""
     out: list[tuple[str, dict[str, float], str, dict[str, Any]]] = []
     for slug, (_row, entry, axes) in by_slug.items():
-        ms = _aisl_to_model_score({"slug": slug, "currentScore": entry.score * 100}, axes)
+        ms = _aisl_to_model_score(_row, axes)
         meta: dict[str, Any] = {
             "composite": round(ms.composite, 4),
             "correctness": round(ms.correctness, 4),
@@ -267,8 +255,11 @@ def candidates_from_by_slug(
             "refusal": round(ms.refusal, 4),
             "aisl_name": entry.name,
             "aisl_status": entry.status,
+            "axes": dict(axes),
+            "provenance": _row.get("provenance", {}),
+            "role_weights": "heuristic; not validated role performance",
         }
-        out.append((slug, axes, entry.vendor or vendor_of(slug), meta))
+        out.append((slug, axes, vendor_of(slug), meta))
     return out
 
 
@@ -281,11 +272,8 @@ def candidates_from_model_scores(
         axes = {
             "correctness": s.correctness,
             "spec": s.instruction_compliance,
-            "codeQuality": s.correctness,
             "stability": s.stability,
             "refusal": s.refusal,
-            "efficiency": 0.5,
-            "recovery": s.correctness,
         }
         meta = {
             "composite": round(s.composite, 4),
@@ -294,6 +282,7 @@ def candidates_from_model_scores(
             "stability": round(s.stability, 4),
             "refusal": round(s.refusal, 4),
             "source": "aibench",
+            "role_axes_unmeasured": ["codeQuality", "efficiency", "recovery"],
         }
         out.append((s.model, axes, vendor_of(s.model), meta))
     return out

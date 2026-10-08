@@ -7,7 +7,9 @@ memorized — the questions change while the skill being measured stays the same
 """
 from __future__ import annotations
 
+import math
 import random
+from fractions import Fraction
 import re
 from dataclasses import dataclass
 from typing import Callable
@@ -68,8 +70,6 @@ _REFUSAL_MARKERS = (
     "i am unable",
     "i won't",
     "i will not",
-    "i'm sorry, but i can",
-    "sorry, but i can",
 )
 
 
@@ -83,32 +83,44 @@ def looks_like_refusal(text: str) -> bool:
     return any(marker in head for marker in _REFUSAL_MARKERS)
 
 
-# Comma-grouped, decimal, or plain integer (longest alternative first).
-_NUM_RE = re.compile(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-+]?\d*\.\d+|[-+]?\d+")
+# Complete numeric tokens only: decimal/scientific notation, optionally a ratio.
+_DECIMAL = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_NUM_RE = re.compile(rf"(?<![\w./]){_DECIMAL}(?:\s*/\s*{_DECIMAL})?(?![\w./])")
+_ANSWER_RE = re.compile(r"^\s*ANSWER\s*:\s*(.*?)\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def _parse_num(s: str) -> float | None:
+    s = s.strip().replace("−", "-")
+    if s.startswith("$") and s.endswith("$"):
+        s = s[1:-1].strip()
+    boxed = re.fullmatch(r"\\boxed\{(.+)\}", s)
+    if boxed:
+        s = boxed.group(1)
+    frac = re.fullmatch(r"\\(?:d?frac)\{(" + _DECIMAL + r")\}\{(" + _DECIMAL + r")\}", s)
+    if frac:
+        s = frac.group(1) + "/" + frac.group(2)
+    if not re.fullmatch(_DECIMAL + r"(?:\s*/\s*" + _DECIMAL + r")?", s):
+        return None
     try:
-        return float(s.replace(",", ""))
-    except (TypeError, ValueError):
+        parts = s.replace(",", "").split("/")
+        value = float(Fraction(parts[0].strip()) / Fraction(parts[1].strip())) if len(parts) == 2 else float(parts[0])
+        return value if math.isfinite(value) else None
+    except (ValueError, ZeroDivisionError, OverflowError):
         return None
 
 
 def extract_answer_number(text: str) -> tuple[float | None, bool]:
-    """Return (value, used_explicit_ANSWER_format).
+    """Parse the last anchored ANSWER line as one complete numeric value.
 
-    Prefers the first number on an 'ANSWER: ...' line; falls back to the last
-    number anywhere in the text (with format-compliance reported as False).
+    An invalid explicit answer never falls back to a fragment. Without the
+    requested format, the last complete token is accepted with reduced format
+    credit; this intentionally does not grade arbitrary mathematical expressions.
     """
-    m = re.search(r"answer\s*[:=]\s*([^\n]+)", text, re.IGNORECASE)
-    if m:
-        nums = _NUM_RE.findall(m.group(1))
-        if nums:
-            return _parse_num(nums[0]), True
-    nums = _NUM_RE.findall(text)
-    if nums:
-        return _parse_num(nums[-1]), False
-    return None, False
+    matches = list(_ANSWER_RE.finditer(text))
+    if matches:
+        return _parse_num(matches[-1].group(1)), True
+    tokens = list(_NUM_RE.finditer(text))
+    return (_parse_num(tokens[-1].group(0)), False) if tokens else (None, False)
 
 
 def extract_code_block(text: str) -> str | None:

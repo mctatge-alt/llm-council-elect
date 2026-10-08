@@ -8,10 +8,11 @@ fully resumable.
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Callable
 
 from .catalog import ModelInfo
-from .providers.base import Provider
+from .providers.base import Completion, Provider
 from .storage import Trial, completed_cells, save_trial
 from .tasks.base import GradeResult, TaskInstance
 
@@ -52,14 +53,21 @@ async def _one_trial(
     run_id: int,
     on_result: Callable[[Trial], None] | None,
 ) -> Trial:
-    completion = await provider.complete(
-        model, inst.messages, temperature=inst.temperature, max_tokens=inst.max_tokens
-    )
+    try:
+        completion = await provider.complete(
+            model, inst.messages, temperature=inst.temperature, max_tokens=inst.max_tokens
+        )
+        if completion.model != model:
+            completion = Completion(model, completion.text, error="provider returned a different model identity")
+    except Exception as error:
+        completion = Completion(model, "", error=f"provider exception: {type(error).__name__}: {error}")
 
     error = completion.error
     if completion.ok:
         try:
             grade = await asyncio.to_thread(inst.grade, completion.text)
+            if any(not math.isfinite(value) or not 0 <= value <= 1 for value in (grade.correctness, grade.instruction_compliance)):
+                raise ValueError("grader produced an invalid score")
         except Exception as e:  # noqa: BLE001 - a grader bug shouldn't lose the cell
             grade = GradeResult(0.0, 0.0, detail=f"grader error: {e}")
             error = f"grader error: {e}"
@@ -102,8 +110,8 @@ async def run_benchmark(
         for k in range(trials)
         if (model, inst.task_id, k) not in done
     ]
-    results = await asyncio.gather(*coros, return_exceptions=True)
-    return [r for r in results if isinstance(r, Trial)]
+    results = await asyncio.gather(*coros)
+    return list(results)
 
 
 def cells_remaining(

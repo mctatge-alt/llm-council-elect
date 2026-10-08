@@ -21,10 +21,10 @@ def code_grader(test_src: str, timeout: float = 10.0):
         if not code:
             # No code block and no def — treat as a non-attempt / format miss.
             return GradeResult(0.0, 0.2, detail="no code block found")
-        result = run_python(code + "\n\n" + test_src, timeout=timeout)
+        result = run_python(code, timeout=timeout, tests=test_src)
         return GradeResult(
             correctness=1.0 if result.passed else 0.0,
-            instruction_compliance=1.0,
+            instruction_compliance=1.0 if text.strip().startswith("```") and text.strip().endswith("```") else 0.4,
             detail=(result.error or "ok") + (f" | {result.stderr[-120:]}" if not result.passed else ""),
         )
 

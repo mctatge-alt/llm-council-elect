@@ -1,6 +1,6 @@
 [project]
 name = "aibench"
-version = "0.1.0"
+version = "0.2.0a1"
 description = "Elect and refresh a Karpathy-style LLM council from AI Stupid Level rankings (llm-council-elect)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,6 +18,25 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["aibench"]
+
+# Local research, agent instructions and machine settings are not release inputs.
+[tool.hatch.build.targets.sdist]
+include = [
+    "/aibench/**/*.py",
+    "/council/council.py",
+    "/commands/*.md",
+    "/tests/test_*.py",
+    "/examples/offline_election.py",
+    "/.github/workflows/ci.yml",
+    "/.env.example",
+    "/.gitignore",
+    "/LICENSE",
+    "/README.md",
+    "/SECURITY.md",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+    "/uv.lock",
+]
 
 [dependency-groups]
 dev = ["pytest>=8.0"]

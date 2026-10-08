@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS runs (
     seed             INTEGER,
     trials_per_task  INTEGER,
     models           TEXT,          -- JSON array of slugs
-    notes            TEXT
+    notes            TEXT,
+    manifest         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS trials (
@@ -83,6 +84,9 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.executescript(_SCHEMA)
+    if "manifest" not in {row[1] for row in conn.execute("PRAGMA table_info(runs)")}:
+        conn.execute("ALTER TABLE runs ADD COLUMN manifest TEXT")
+        conn.commit()
     return conn
 
 
@@ -93,11 +97,12 @@ def create_run(
     trials_per_task: int,
     models: list[str],
     notes: str = "",
+    manifest: dict | None = None,
 ) -> int:
     cur = conn.execute(
-        "INSERT INTO runs (started_at, preset, seed, trials_per_task, models, notes) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (_now(), preset, seed, trials_per_task, json.dumps(models), notes),
+        "INSERT INTO runs (started_at, preset, seed, trials_per_task, models, notes, manifest) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (_now(), preset, seed, trials_per_task, json.dumps(models), notes, json.dumps(manifest, sort_keys=True) if manifest else None),
     )
     conn.commit()
     return int(cur.lastrowid)
@@ -124,7 +129,7 @@ def save_trial(conn: sqlite3.Connection, run_id: int, t: Trial) -> None:
             run_id, t.model, t.task_id, t.category, t.trial_idx, t.correctness,
             t.instruction_compliance, int(t.refused), t.latency_s, t.cost_usd,
             t.prompt_tokens, t.completion_tokens, t.error, t.detail,
-            t.response[:4000], _now(),
+            t.response, _now(),
         ),
     )
     conn.commit()

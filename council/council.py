@@ -26,18 +26,6 @@ from pathlib import Path
 
 import httpx
 
-_DEFAULT_MEMBERS = [
-    {"role": "contrarian", "title": "The Contrarian", "model": "x-ai/grok-4.3",
-     "system": "You are the Contrarian on an LLM Council. Find flaws and risks. Be direct."},
-    {"role": "first_principles", "title": "The First Principles Thinker",
-     "model": "anthropic/claude-sonnet-4.5",
-     "system": "You are the First Principles Thinker. Strip assumptions and rebuild from basics."},
-    {"role": "outsider", "title": "The Outsider", "model": "meta-llama/llama-4-maverick",
-     "system": "You are the Outsider. No user context — only what is in the prompt."},
-    {"role": "executor", "title": "The Executor", "model": "openai/gpt-5.1",
-     "system": "You are the Executor. Focus on concrete next steps."},
-]
-_DEFAULT_CHAIRMAN_MODEL = "google/gemini-3.1-pro-preview"
 _GENERIC_SYSTEM = (
     "You are an advisor on an LLM Council. Answer the user's question clearly and specifically."
 )
@@ -68,7 +56,7 @@ def _parse_member(raw: dict) -> Member | None:
 
 
 def load_council_config() -> tuple[list[Member], str | None]:
-    """Read models.json (from aibench) or use built-in defaults."""
+    """Read an explicit roster; never silently substitute guessed model IDs."""
     cfg = Path(__file__).resolve().parent / "models.json"
     if cfg.exists():
         try:
@@ -85,12 +73,12 @@ def load_council_config() -> tuple[list[Member], str | None]:
                     Member(role=f"advisor_{i+1}", title=f"Advisor {i+1}", model=s, system=_GENERIC_SYSTEM)
                     for i, s in enumerate(slugs)
                 ], data.get("chairman_model")
-        except (ValueError, OSError):
-            pass
-    return [_parse_member(m) for m in _DEFAULT_MEMBERS if _parse_member(m)], _DEFAULT_CHAIRMAN_MODEL
+        except (ValueError, OSError) as error:
+            raise RuntimeError(f"Invalid council roster {cfg}; run aibench refresh explicitly.") from error
+    raise RuntimeError(f"No usable council roster at {cfg}; run aibench refresh explicitly.")
 
 
-MEMBERS, CHAIRMAN_MODEL = load_council_config()
+MEMBERS, CHAIRMAN_MODEL = [], None
 
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 TIMEOUT = 180.0
@@ -197,9 +185,10 @@ async def stage3_chairman(
 
 
 async def run(question: str, quick: bool, chairman: bool) -> dict:
+    members, chairman_model = load_council_config()
+    if chairman and not chairman_model:
+        raise RuntimeError("No paid chairman model configured; use --no-chairman for in-editor synthesis.")
     key = load_api_key()
-    members = MEMBERS
-    chairman_model = CHAIRMAN_MODEL or _DEFAULT_CHAIRMAN_MODEL
     async with httpx.AsyncClient() as client:
         opinions = await stage1_first_opinions(client, key, question, members)
         reviews = None if quick else await stage2_review(client, key, question, opinions, members)
@@ -232,7 +221,10 @@ def main() -> None:
         if extra:
             question = f"{question}\n\n--- Additional context ---\n{extra}"
 
-    result = asyncio.run(run(question, args.quick, chairman=not args.no_chairman))
+    try:
+        result = asyncio.run(run(question, args.quick, chairman=not args.no_chairman))
+    except RuntimeError as error:
+        parser.exit(1, str(error) + "\n")
 
     if args.json:
         print(json.dumps(result, indent=2))

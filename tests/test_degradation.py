@@ -1,6 +1,13 @@
 """Degradation detection: synthetic series + a small in-memory history. No network."""
 from aibench.degradation import SeriesPoint, analyze, build_series, check
-from aibench.storage import Trial, connect, create_run, save_trial
+from aibench.storage import Trial, connect, create_run as raw_create_run, save_trial
+from aibench.manifest import build_manifest
+from aibench.tasks.base import TaskInstance
+
+def create_run(conn, preset, seed, count, models, notes="", task_id="t1"):
+    tasks = [TaskInstance(task_id, "x", [], lambda _: None)]
+    return raw_create_run(conn, preset, seed, count, models, notes,
+                          manifest=build_manifest(seed, models, tasks, count, {}))
 
 
 def _pts(vals):
@@ -49,7 +56,7 @@ def test_build_series_skips_noncomparable(tmp_path):
     conn = connect(tmp_path / "t.db")
     r1 = create_run(conn, "p", 1, 1, ["a/m"])
     save_trial(conn, r1, _trial("a/m", "t1", 1.0))
-    r2 = create_run(conn, "p", 2, 1, ["a/m"])
+    r2 = create_run(conn, "p", 2, 1, ["a/m"], task_id="t2")
     save_trial(conn, r2, _trial("a/m", "t2", 1.0))   # different task set
     series = build_series(conn, {"t1"}, {})
     assert len(series["a/m"]) == 1   # only the run covering t1 counts
